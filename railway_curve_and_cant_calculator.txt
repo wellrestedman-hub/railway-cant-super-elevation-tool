@@ -1,0 +1,232 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <string.h>
+#include <time.h>
+
+/* IRPWM 2020 Para 406 & RDSO geometric constants */
+#define BG_DYN_GAUGE   1750.0f
+#define SG_DYN_GAUGE   1500.0f
+#define CANT_DIVISOR   127.0f
+#define MIN_BG_RADIUS  175.0f   /* ~10 deg curve sharp limit on BG mainlines */
+#define MAX_CANT_RATE  0.008f   /* 1 in 125 rate of change of cant/deficiency */
+
+typedef struct {
+    char code[12];
+    char label[36];
+    float g_mm;
+    float v_max;
+    float ca_cap;
+    float cd_cap;
+} StockSpec;
+
+/* Rolling stock lookup table instead of giant switch blocks */
+static const StockSpec FLEET[] = {
+    {"VB-160",  "Vande Bharat Express (BG)",      BG_DYN_GAUGE, 160.0f, 165.0f, 100.0f},
+    {"RAJ-140", "Rajdhani / Shatabdi (BG)",       BG_DYN_GAUGE, 140.0f, 165.0f, 100.0f},
+    {"EMU-110", "MEMU / DEMU Suburban (BG)",      BG_DYN_GAUGE, 110.0f, 165.0f,  75.0f},
+    {"DSL-110", "Diesel / Mail Express (BG)",     BG_DYN_GAUGE, 110.0f, 140.0f,  75.0f},
+    {"BOXNHL",  "Heavy Freight - BOXNHL (BG)",    BG_DYN_GAUGE,  75.0f, 140.0f,  75.0f},
+    {"MTR-SG",  "Urban Metro Rail (SG)",          SG_DYN_GAUGE,  85.0f, 150.0f,  85.0f},
+    {"TRM-SG",  "Street Tram / Light Rail (SG)",  SG_DYN_GAUGE,  45.0f,  50.0f,  40.0f}
+};
+#define FLEET_SZ (int)(sizeof(FLEET) / sizeof(FLEET[0]))
+
+static void clear_line(void) {
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF) {}
+}
+
+/* Append run log for audit / viva verification */
+static void log_calc(const char *mode, const char *stock, float r_m, float v_kmh, float ca, float cd, int ok) {
+    FILE *fp = fopen("curve_audit.log", "a");
+    if (!fp) return;
+
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    char ts[24];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", t);
+
+    fprintf(fp, "[%s] %-6s | %-8s | R=%.1fm | V=%.1f | Ca=%.0fmm | Cd=%.1fmm | %s\n",
+            ts, mode, stock, r_m, v_kmh, ca, cd, ok ? "PASS" : "RESTRICT");
+    fclose(fp);
+}
+
+static void single_stock_check(void) {
+    int idx, mode;
+    float r_m, v_op;
+
+    printf("\nAvailable Rolling Stock:\n");
+    for (int i = 0; i < FLEET_SZ; i++) {
+        printf("  %d) [%-7s] %-30s (Vmax: %.0f km/h)\n",
+               i + 1, FLEET[i].code, FLEET[i].label, FLEET[i].v_max);
+    }
+
+    printf("Select stock [1-%d]: ", FLEET_SZ);
+    if (scanf("%d", &idx) != 1 || idx < 1 || idx > FLEET_SZ) {
+        clear_line();
+        printf("Invalid stock index.\n");
+        return;
+    }
+
+    StockSpec s = FLEET[idx - 1];
+    printf("\nLoaded %s | Gauge=%.0fmm | Ca_max=%.0fmm | Cd_max=%.0fmm\n",
+           s.code, s.g_mm, s.ca_cap, s.cd_cap);
+
+    printf("Speed mode -> (1) Sectional Vmax %.0f km/h  (2) Custom: ", s.v_max);
+    if (scanf("%d", &mode) != 1) {
+        clear_line();
+        printf("Bad input.\n");
+        return;
+    }
+
+    if (mode == 1) {
+        v_op = s.v_max;
+    } else if (mode == 2) {
+        printf("Enter speed (km/h): ");
+        if (scanf("%f", &v_op) != 1 || v_op <= 0.0f) {
+            clear_line();
+            printf("Speed has to be positive.\n");
+            return;
+        }
+        if (v_op > s.v_max) {
+            printf("Note: %.1f km/h exceeds stock booked speed (%.0f km/h).\n", v_op, s.v_max);
+        }
+    } else {
+        printf("Unknown speed option.\n");
+        return;
+    }
+
+    printf("Horizontal curve radius R (meters): ");
+    if (scanf("%f", &r_m) != 1 || r_m <= 0.0f) {
+        clear_line();
+        printf("Radius must be > 0.\n");
+        return;
+    }
+
+    /* Domain sanity check: sharp curves on Broad Gauge */
+    if (s.g_mm == BG_DYN_GAUGE && r_m < MIN_BG_RADIUS) {
+        printf("Warning: R=%.1fm is sharper than 10-deg BG limit (175m); check gauge widening.\n", r_m);
+    }
+
+    /* Core geometry math inline rather than scattered 1-line helpers */
+    float e_eq = (s.g_mm * v_op * v_op) / (CANT_DIVISOR * r_m);
+    float ca_prov = (e_eq > s.ca_cap) ? s.ca_cap : ((int)((e_eq + 2.5f) / 5.0f) * 5.0f);
+    float cd_act = (e_eq > ca_prov) ? (e_eq - ca_prov) : 0.0f;
+
+    /* IRPWM transition curve length = max(0.008*Ca*V, 0.008*Cd*V, 0.72*Ca) */
+    float l_ca = MAX_CANT_RATE * ca_prov * v_op;
+    float l_cd = MAX_CANT_RATE * cd_act * v_op;
+    float l_grad = 0.72f * ca_prov;
+    float l_trans = (l_ca > l_cd) ? l_ca : l_cd;
+    if (l_grad > l_trans) l_trans = l_grad;
+
+    int is_safe = (cd_act <= s.cd_cap);
+
+    printf("\n--- DESIGN SHEET [%s] ---\n", s.code);
+    printf("Curve Radius (R)       : %.2f m (Degree ~ %.2f deg)\n", r_m, 1750.0f / r_m);
+    printf("Booked / Run Speed (V) : %.2f km/h\n", v_op);
+    printf("Equilibrium Cant (e)   : %.2f mm\n", e_eq);
+    printf("Provided Cant (Ca)     : %.0f mm  [Cap: %.0f mm]\n", ca_prov, s.ca_cap);
+    printf("Cant Deficiency (Cd)   : %.2f mm  [Cap: %.0f mm]\n", cd_act, s.cd_cap);
+    printf("Transition Length (L)  : %.2f m\n", l_trans);
+
+    if (!is_safe) {
+        float v_safe = sqrtf(((ca_prov + s.cd_cap) * CANT_DIVISOR * r_m) / s.g_mm);
+        printf("Verdict                : PSR REQUIRED -> Restrict speed to %.2f km/h\n", v_safe);
+    } else {
+        printf("Verdict                : CLEAR for %.2f km/h\n", v_op);
+    }
+
+    log_calc("SINGLE", s.code, r_m, v_op, ca_prov, cd_act, is_safe);
+}
+
+static void mixed_corridor_check(void) {
+    float r_m, v_exp, v_frt;
+    const float ca_max = 165.0f;
+    const float cd_max = 100.0f; /* Nominated fast stock (Group A/B) */
+    const float ce_max = 75.0f;  /* IRPWM freight cant excess limit */
+
+    printf("\n--- BG MIXED-TRAFFIC CORRIDOR CHECK ---\n");
+    printf("Curve Radius R (meters): ");
+    if (scanf("%f", &r_m) != 1 || r_m <= 0.0f) {
+        clear_line();
+        printf("Radius must be > 0.\n");
+        return;
+    }
+
+    printf("Fastest Express Vmax (km/h): ");
+    if (scanf("%f", &v_exp) != 1) { clear_line(); return; }
+
+    printf("Slowest Freight Speed (km/h): ");
+    if (scanf("%f", &v_frt) != 1) { clear_line(); return; }
+
+    if (v_exp <= 0.0f || v_frt <= 0.0f || v_frt >= v_exp) {
+        printf("Error: Freight speed must be positive and strictly below express speed.\n");
+        return;
+    }
+
+    float e_exp = (BG_DYN_GAUGE * v_exp * v_exp) / (CANT_DIVISOR * r_m);
+    float e_frt = (BG_DYN_GAUGE * v_frt * v_frt) / (CANT_DIVISOR * r_m);
+
+    /* Anchor provided cant to freight excess ceiling, then clamp to express eq & 165mm */
+    float ca = e_frt + ce_max;
+    if (ca > e_exp) ca = e_exp;
+    if (ca > ca_max) ca = ca_max;
+    ca = (int)((ca + 2.5f) / 5.0f) * 5.0f;
+
+    float cd = (e_exp > ca) ? (e_exp - ca) : 0.0f;
+    float ce = (ca > e_frt) ? (ca - e_frt) : 0.0f;
+    int ok = (cd <= cd_max && ce <= ce_max);
+
+    printf("\n--- CORRIDOR OUTPUT (R = %.1f m) ---\n", r_m);
+    printf("Eq. Cant Express / Freight : %.2f mm / %.2f mm\n", e_exp, e_frt);
+    printf("Design Provided Cant (Ca)  : %.0f mm\n", ca);
+    printf("Express Deficiency (Cd)    : %.2f mm (Limit %.0f mm)\n", cd, cd_max);
+    printf("Freight Excess (Ce)        : %.2f mm (Limit %.0f mm)\n", ce, ce_max);
+
+    if (ok) {
+        printf("Verdict                    : COMPATIBLE (No PSR needed)\n");
+    } else {
+        printf("Verdict                    : INCOMPATIBLE SPEED BAND\n");
+        if (cd > cd_max) {
+            float v_exp_lim = sqrtf(((ca + cd_max) * CANT_DIVISOR * r_m) / BG_DYN_GAUGE);
+            printf("  * Express Cd exceeded -> Cap express to %.1f km/h\n", v_exp_lim);
+        }
+        if (ce > ce_max) {
+            float v_frt_min = sqrtf(((ca - ce_max) * CANT_DIVISOR * r_m) / BG_DYN_GAUGE);
+            printf("  * Freight Ce exceeded -> Inner rail wear risk (min freight %.1f km/h)\n", v_frt_min);
+        }
+    }
+
+    log_calc("MIXED", "BG-CORR", r_m, v_exp, ca, cd, ok);
+}
+
+int main(void) {
+    int cmd;
+
+    for (;;) {
+        printf("\n[IRPWM Curve & Cant Calculator]\n");
+        printf(" 1. Single Rolling Stock Check\n");
+        printf(" 2. Mixed-Traffic Corridor Check\n");
+        printf(" 3. Quit\n");
+        printf("> ");
+
+        if (scanf("%d", &cmd) != 1) {
+            clear_line();
+            printf("Enter 1, 2, or 3.\n");
+            continue;
+        }
+
+        if (cmd == 1) {
+            single_stock_check();
+        } else if (cmd == 2) {
+            mixed_corridor_check();
+        } else if (cmd == 3) {
+            break;
+        } else {
+            printf("Invalid choice.\n");
+        }
+    }
+    return 0;
+}
